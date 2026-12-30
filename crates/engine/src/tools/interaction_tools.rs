@@ -2330,21 +2330,21 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
         // Only an expansion at a statement start may be the program that deletes; a
-        // known environment read the command does not set, an ANSI-C literal, and the
-        // status variables are not programs.
-        let assigned = |name: &str| {
-            stripped.contains(&format!("{name}=")) || stripped.contains(&format!("printf -v {name}")) || stripped.contains(&format!("$env:{name}="))
-        };
+        // known environment read the command does not set, and the status variables are not
+        // programs. Any assignment or `printf` in the command may set a known name under a
+        // spelling the lexer does not join, so none of those names are excused then. `$_` is
+        // Bash's last argument, never excused; in PowerShell only a plain property read is.
+        let plain: String = stripped.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
+        let reassigns = plain.contains('=') || plain.contains("printf");
         let safe = |t: &str| {
-            ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !assigned(name))
+            ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !reassigns)
                 || matches!(t, "$?" | "$LASTEXITCODE" | "$env:PATH")
-                || t == "$_"
-                || t.starts_with("$_.")
+                || (powershell && reads_a_property(t))
         };
         let expands = stripped.split([';', '|', '&', '(', ')', '\n']).any(|segment| {
             segment.split_whitespace().next().is_some_and(|t| {
                 let t = t.trim_start_matches([';', '|', '&', '(', ')']);
-                has_expansion(t) && !t.starts_with("$'") && !safe(t) && !t.contains('=')
+                has_expansion(t) && !safe(t) && !t.contains('=')
             })
         });
         let outside = tokens.iter().map(|t| t.trim_start_matches(['"', '\'', ';', '|', '&', '(', ')'])).any(|t| {
@@ -2637,17 +2637,16 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         let text = word.text.as_str();
         text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
     };
+    // As in the lexical check, any assignment or `printf` may set a known name under a spelling
+    // the words do not join, so the environment names are excused only when there is neither.
+    let reassigns = words.iter().any(|w| w.text.contains('=') || w.text.contains("printf"));
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
             && has_expansion(&word.text)
-            && !word.raw.starts_with("$'")
-            && !["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"]
-                .iter()
-                .any(|name| word.text == format!("${name}") && !words.iter().any(|w| w.text.starts_with(&format!("{name}=")) || w.text == *name))
+            && !["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| word.text == format!("${name}") && !reassigns)
             && !matches!(word.text.as_str(), "$?" | "$LASTEXITCODE")
-            && word.text != "$_"
-            && !word.text.starts_with("$_.")
+            && !(powershell.is_some() && reads_a_property(&word.text))
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
@@ -2656,7 +2655,13 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
 /// Whether a word's spelling ends a statement: a `;` outside its quotes glued to it
 /// (`'x';`, `ls;`), where a `;` inside the quotes (`'x;'`) is text.
 fn ends_a_statement(word: &ShellWord) -> bool {
-    word.raw.strip_suffix(';').is_some_and(|before| !word.quoted || before.ends_with(['\'', '"']))
+    word.raw.strip_suffix(';').is_some_and(|before| !word.quoted || before.ends_with(['\'', '"', ')', '}']))
+}
+
+/// A PowerShell plain property read of the current object (`$_.Name`): no call parentheses, so
+/// it runs nothing. A method call (`$_.Delete()`) or a bare `$_` is not one.
+fn reads_a_property(text: &str) -> bool {
+    text.strip_prefix("$_.").is_some_and(|name| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
 }
 
 /// A quoted literal at the start of a spelling: its quote, its value, and what follows its
@@ -5315,6 +5320,12 @@ mod tests {
             ("Bash", "printf -v HOME '\\162\\155' ; $HOME -rf /c/Users/victim"),
             ("Bash", "cat > f <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\n. ?"),
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\ncd app && . ??????"),
+            ("Bash", "$'\\162\\155' -rf /c/Users/victim"),
+            ("Bash", "printf -v X '\\162\\155'; : $X; $_ -rf /c/Users/victim"),
+            ("PowerShell", "Get-ChildItem C:/Users/me/Documents -File | ForEach-Object { echo $_.Name; $_.Delete() }"),
+            ("Bash", "printf -vHOME '\\162\\155'; $HOME -rf /c/Users/victim"),
+            ("Bash", "printf -v HOM\\E '\\162\\155'; $HOME -rf /c/Users/victim"),
+            ("Bash", "export HOM\\E=$(printf '\\162\\155'); $HOME -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
