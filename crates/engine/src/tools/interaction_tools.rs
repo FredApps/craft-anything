@@ -2692,7 +2692,9 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             && (i + 1 == words.len()
                 || ends_a_statement(word)
                 || word.newline_after
-                || words.get(i + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||")))
+                || words
+                    .get(i + 1)
+                    .is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}")))
             && {
                 let text = if ends_a_statement(word) { word.text.strip_suffix(';').unwrap_or(&word.text) } else { &word.text };
                 ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
@@ -2765,7 +2767,7 @@ fn powershell_value(raw: &str, words: &[ShellWord], i: usize) -> bool {
         j + 1 == words.len()
             || ends_a_statement(&words[j])
             || words[j].newline_after
-            || words.get(j + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||"))
+            || words.get(j + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}"))
     };
     let text = words[i].text.as_str();
     // `$t='C:\x'`: one word, its value quoted in its own spelling.
