@@ -2332,7 +2332,8 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
         if end.is_empty() || end.contains(char::is_whitespace) || !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
             return command.to_string();
         }
-        let segment = before.rsplit(['&', ';', '|', '(', '{']).next().unwrap_or(before).trim();
+        // `{` is no separator here: `{cat` is one word, an argument, not a group opening.
+        let segment = before.rsplit(['&', ';', '|', '(']).next().unwrap_or(before).trim();
         let words: Vec<&str> = segment.split_whitespace().collect();
         let rest = rest.trim();
         let target = match words.as_slice() {
@@ -2398,17 +2399,24 @@ struct LineQuoting {
 }
 
 fn line_quoting(line: &str, mut quote: Option<char>) -> LineQuoting {
+    // `$` stands for a Bash ANSI-C quote (`$'…'`), where a backslash escapes the next
+    // character, so `\'` does not close it as it would a plain single quote.
     let mut heredoc = None;
     let mut joins = false;
     let mut chars = line.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         match quote {
+            Some('$') if c == '\'' => quote = None,
             Some(q) if c == q => quote = None,
             Some('\'') => {}
             Some(_) if c == '\\' => {
                 chars.next();
             }
             Some(_) => {}
+            None if c == '$' && chars.peek().is_some_and(|&(_, next)| next == '\'') => {
+                chars.next();
+                quote = Some('$');
+            }
             None if c == '\'' || c == '"' => quote = Some(c),
             None if c == '\\' => joins = chars.next().is_none(),
             None if c == '<' && heredoc.is_none() && chars.peek().is_some_and(|&(_, next)| next == '<') => heredoc = Some(at),
@@ -2979,6 +2987,19 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
+            // `$` stands for a Bash ANSI-C quote (`$'…'`), where `\'` is text, not the end.
+            Some('$') if c == '\\' => {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+            }
+            Some('$') if c == '\'' => {
+                quote = None;
+                raw.push(c);
+            }
             Some(q) if c == q => {
                 quote = None;
                 raw.push(c);
@@ -2986,6 +3007,14 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             Some(_) => {
                 word.push(c);
                 raw.push(c);
+            }
+            None if c == '$' && chars.peek() == Some(&'\'') => {
+                chars.next();
+                quote = Some('$');
+                quoted = true;
+                started = true;
+                word.push(c);
+                raw.push_str("$'");
             }
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
@@ -2999,6 +3028,18 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
                     word.push(n);
                     raw.push(n);
                 }
+                started = true;
+            }
+            // An escaped metacharacter is text (`\'` opens no quote, `\;` ends no statement);
+            // a backslash before anything else stays, so Windows paths keep theirs.
+            None if c == '\\' && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '$' | '`' | '#')) => {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+                escaped = true;
                 started = true;
             }
             None if c.is_whitespace() => {
@@ -5049,6 +5090,12 @@ mod tests {
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\ncd app && ./run.sh"),
             // A `;` after a space still starts the next statement.
             ("PowerShell", "$t = 'x' ;$f.Delete(); ls C:/Users"),
+            // In a Bash ANSI-C quote `\'` is text, so the quote runs over the `cat` line and
+            // the line that closes it runs `$X` beside an outside path.
+            ("Bash", "X=printf; echo $'\\'\n(cat > app/notes.txt <<\"E\"\n'; echo \\'; echo; $X /c/Users\nE"),
+            ("Bash", "echo $'\\'\ncat > f <<\"E\"\n'; $X /c/Users\nE"),
+            // `{cat` is one word, an argument of the shell reading the body, not a group.
+            ("Bash", "X=bash; export Y=printf; $X -s {cat > app/notes.txt <<'E'\necho; $Y /c/Users\nE"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
