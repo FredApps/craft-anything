@@ -2335,7 +2335,7 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
         // spelling the lexer does not join, so none of those names are excused then. `$_` is
         // Bash's last argument, never excused; in PowerShell only a plain property read is.
         let plain: String = stripped.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
-        let reassigns = plain.contains('=') || plain.contains("printf");
+        let reassigns = plain.contains('=') || ["printf","read","mapfile","readarray","getopts","Set-Variable","New-Variable"].iter().any(|n| plain.contains(n));
         let safe = |t: &str| {
             ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !reassigns)
                 || matches!(t, "$?" | "$LASTEXITCODE" | "$env:PATH")
@@ -2628,15 +2628,24 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     // unquoted `.` runs the next word (`. $t`); the word reading alone would leave what
     // follows unchecked at a command position.
     let separator = |word: &ShellWord| {
+        // The part after the last operator glued in the word (`true&&exec`, `ls|.`) is what
+        // puts the next word at a command position.
+        let tail = word.text.rsplit([';', '|', '(', ')', '\n', '&']).next().unwrap_or("");
         word.newline_after
             || ends_a_statement(word)
             || (!word.quoted && word.text.ends_with([';', '|', '(', ')', '\n', '&']))
             || (!word.quoted
                 && matches!(
-                    word.text.to_ascii_lowercase().as_str(),
-                    "{" | "then" | "do" | "else" | "!" | "nohup" | "eval" | "command" | "exec" | "env" | "nice" | "sudo" | "time" | "&" | "."
+                    tail.to_ascii_lowercase().as_str(),
+                    "{" | "then" | "do" | "else" | "if" | "elif" | "while" | "until" | "!" | "nohup" | "eval" | "command" | "exec" | "env"
+                        | "nice" | "sudo" | "time" | "timeout" | "&" | "."
                 ))
-            || (!word.quoted && word.text.contains('=') && !word.text.starts_with('$'))
+    };
+    let assignment = |word: &ShellWord| {
+        !word.quoted
+            && word.text.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
     };
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
@@ -2671,7 +2680,12 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     };
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
-        (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
+        (i == 0
+                || separator(&words[i - 1])
+                || (assignment(&words[i - 1]) && (i < 2 || separator(&words[i - 2])))
+                || word.raw.starts_with([';', '|', '&'])
+                || word.raw.contains("$(")
+                || word.raw.contains('`'))
             && has_expansion(&word.text)
             && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
@@ -5394,6 +5408,10 @@ mod tests {
             ("Bash", "echo x; if :; then $X -rf /c/Users/victim; fi"),
             ("Bash", "echo x; A=1 $X -rf /c/Users/victim"),
             ("Bash", "echo x; nohup $X -rf /c/Users/victim"),
+            ("Bash", "true&&exec $X -rf /c/Users/victim"),
+            ("Bash", "echo x; if $X -rf /c/Users/victim; then :; fi"),
+            ("Bash", "echo a|$X -rf /c/Users/victim"),
+            ("Bash", "echo $($X -rf /c/Users/victim)"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
@@ -5405,6 +5423,7 @@ mod tests {
             ("PowerShell", "Get-ChildItem C:/example | ForEach-Object { $_.Name }"),
             ("PowerShell", "$LASTEXITCODE; ls C:/example"),
             ("PowerShell", "sv Foo 'x'; ls C:/example"),
+            ("Bash", "cmake -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS .."),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
