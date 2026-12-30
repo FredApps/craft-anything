@@ -2372,20 +2372,33 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
     // unrelated word (`a` in `cat`) is not a mention.
     let words = shell_words(&stripped);
     for target in &targets {
-        let written = targets.iter().filter(|t| *t == target).count();
         let name = target.rsplit('/').next().unwrap_or(target);
-        let mentions = words
-            .iter()
-            .filter(|word| {
-                let word = word.trim_start_matches('>').trim_start_matches("./");
-                word == target || word.rsplit('/').next() == Some(name)
-            })
-            .count();
+        let written = targets.iter().filter(|t| t.rsplit('/').next() == Some(name)).count();
+        // A mention glued to an operator (`. app/run.sh;`, `S=run.sh;`) still names the file,
+        // and an escaped spelling (`./r\un.sh`) names it too.
+        let mentions: usize = words.iter().map(|word| file_name_mentions(&word.replace('\\', ""), name)).sum();
         if mentions > written {
             return command.to_string();
         }
     }
     stripped
+}
+
+/// How many times `name` occurs in `word` as a whole file name: a file-name character
+/// (alphanumeric, `_`, `-`, `.`) beside it makes it part of a longer name, not a mention.
+fn file_name_mentions(word: &str, name: &str) -> usize {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut count = 0;
+    let mut rest = word;
+    while let Some(at) = rest.find(name) {
+        let before_ok = rest[..at].chars().next_back().is_none_or(|c| !name_char(c));
+        let after_ok = rest[at + name.len()..].chars().next().is_none_or(|c| !name_char(c));
+        if before_ok && after_ok {
+            count += 1;
+        }
+        rest = &rest[at + name.len()..];
+    }
+    count
 }
 
 /// How one line is quoted, read from the quote an earlier line left open (`quote`): where its
@@ -5096,6 +5109,9 @@ mod tests {
             ("Bash", "echo $'\\'\ncat > f <<\"E\"\n'; $X /c/Users\nE"),
             // `{cat` is one word, an argument of the shell reading the body, not a group.
             ("Bash", "X=bash; export Y=printf; $X -s {cat > app/notes.txt <<'E'\necho; $Y /c/Users\nE"),
+            // A later mention glued to an operator still names the written file.
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/run.sh; echo done"),
+            ("Bash", "cat > run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nS=run.sh; . \"./$S\""),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
