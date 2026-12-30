@@ -2710,16 +2710,16 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 .last()
                 .is_some_and(|k| {
                     k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))
-                }))
+                })
             || (words[i - 1].text.rsplit([';', '|', '(', ')', '&']).next() == Some(".")
                 && (powershell.is_some() || i < 2 || separator(&words[i - 2]) || words[i - 1].text.contains([';', '|', '(', '&'])))
             || word.raw.starts_with([';', '|', '&'])
             || word.raw.contains("$($")
-            || word.raw.contains("`$")
-                && has_expansion(&word.text)
-                && !printed_value(i, word)
-                && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
-                && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+            || word.raw.contains("`$"))
+            && has_expansion(&word.text)
+            && !printed_value(i, word)
+            && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
+            && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
 }
 
