@@ -2273,8 +2273,28 @@ fn ambiguous_lexical(text: &str) -> bool {
 /// Whether a semicolon is glued inside a word (`'x';$f.Delete(…)`), where the word
 /// reading cannot place the statement boundary it makes in either shell.
 fn glued_semicolon(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    chars.windows(3).any(|w| w[1] == ';' && !w[0].is_whitespace() && !w[2].is_whitespace())
+    let mut quote: Option<Quote> = None;
+    let mut chars = text.chars().peekable();
+    let mut previous: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => {
+                chars.next();
+            }
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == ';' && previous.is_some_and(|p| !p.is_whitespace()) && chars.peek().is_some_and(|n| !n.is_whitespace()) => return true,
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None => {}
+        }
+        previous = Some(c);
+    }
+    false
 }
 
 /// Whether a statement separator leads the command or a line (`;$f.Delete(…)`), where
@@ -2303,11 +2323,25 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     // expansion and an outside path are both present, refuse rather than trust either
     // reading to have placed the statement boundaries right.
     let stripped = without_cat_heredoc_bodies(command);
-    if ambiguous_lexical(&stripped) || glued_semicolon(&stripped) || leading_separator(&stripped) {
+    if ambiguous_lexical(&stripped)
+        || glued_semicolon(&stripped)
+        || leading_separator(&stripped)
+        || (powershell && stripped.contains(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}']))
+    {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
-        let expands = tokens.iter().any(|t| has_expansion(t));
-        let outside =
-            tokens.iter().map(|t| t.trim_start_matches(['"', '\''])).any(|t| t.starts_with(['/', '~']) || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\"));
+        // A known environment read or an ANSI-C literal is not a program that may delete.
+        let expands = tokens.iter().any(|t| {
+            let t = t.trim_start_matches([';', '|', '&', '(', ')']);
+            has_expansion(t)
+                && !t.starts_with("$'")
+                && !t.split('=').next().is_some_and(|lhs| lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && t.contains('='))
+                && !["$HOME", "$PATH", "$PWD", "$USER", "$SHELL", "$TERM", "$LANG", "$IFS", "$env:PATH"].iter().any(|safe| t.starts_with(safe))
+        });
+        let outside = tokens.iter().map(|t| t.trim_start_matches(['"', '\'', ';', '|', '&', '(', ')'])).any(|t| {
+            t.starts_with(['/', '~'])
+                || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+                || (has_expansion(t) && (t.contains(":/") || t.contains(":\\") || t.contains("/home/") || t.contains("/Users/")))
+        });
         if expands && outside {
             return true;
         }
@@ -2595,6 +2629,8 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
             && has_expansion(&word.text)
+            && !word.text.starts_with("$'")
+            && !["$HOME", "$PATH", "$PWD", "$USER", "$SHELL", "$TERM", "$LANG", "$IFS"].iter().any(|safe| word.text.starts_with(safe))
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
@@ -2733,14 +2769,8 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
     // Bash joins a backslash line continuation, except in a comment, and cmd doesn't; where the
     // command's words and folders land can't be known, so refuse rather than guess. The same goes
     // for any command the word reading may not see whole.
-    if has_ambiguous_quote(command)
-        || has_ambiguous_escape(command)
-        || ambiguous_lexical(command)
-        || glued_semicolon(command)
-        || leading_separator(command)
-        || command.contains("\\\n")
-        || hides_commands(command, &words)
-    {
+    let stripped = without_cat_heredoc_bodies(command);
+    if has_ambiguous_quote(&stripped) || has_ambiguous_escape(&stripped) || command.contains("\\\n") || hides_commands(command, &words) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -5165,6 +5195,12 @@ mod tests {
             ("Bash", "echo $'a\\'b'; ls app"),
             ("Bash", "cat > app/x.js <<'E'\nconst s = \\\"${name}\\\"; // see /etc/hosts\nE"),
             ("Bash", "curl -d \"{\\\"a\\\":\\\"$A\\\"}\" -o /dev/null"),
+            ("Bash", "rm -rf app/dist && sed -i 's/a/b/;s/c/d/' app/x.txt"),
+            ("Bash", "cat > app/config.ini <<'E'\n; settings\nE\nrm -f app/old.ini"),
+            ("Bash", "cat > app/README.md <<'E'\n| col | x |\nE\nrm -f app/old.md"),
+            ("Bash", "ls /usr/lib;echo $HOME"),
+            ("Bash", "grep -n $'\\t' /etc/hosts"),
+            ("Bash", "printf $'a\\tb\\n' > app/out.txt"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -5252,6 +5288,7 @@ mod tests {
             ("Bash", "|$X /c/Users"),
             ("Bash", "&$X /c/Users"),
             ("PowerShell", "Write-Output 'C:/example' ;$f.ToString('x')"),
+            ("PowerShell", "echo 'a\u{2019}; $f = Get-Item C:/Users/me/victim.txt; $f.Delete(); echo \u{2018}b'"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
