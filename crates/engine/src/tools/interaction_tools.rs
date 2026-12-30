@@ -2329,13 +2329,23 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
         || (powershell && stripped.contains(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}']))
     {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
-        // A known environment read or an ANSI-C literal is not a program that may delete.
-        let expands = tokens.iter().any(|t| {
-            let t = t.trim_start_matches([';', '|', '&', '(', ')']);
-            has_expansion(t)
-                && !t.starts_with("$'")
-                && !t.split('=').next().is_some_and(|lhs| lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && t.contains('='))
-                && !["$HOME", "$PATH", "$PWD", "$USER", "$SHELL", "$TERM", "$LANG", "$IFS", "$env:PATH"].iter().any(|safe| t.starts_with(safe))
+        // Only an expansion at a statement start may be the program that deletes; a
+        // known environment read the command does not set, an ANSI-C literal, and the
+        // status variables are not programs.
+        let assigned = |name: &str| {
+            stripped.contains(&format!("{name}=")) || stripped.contains(&format!("printf -v {name}")) || stripped.contains(&format!("$env:{name}="))
+        };
+        let safe = |t: &str| {
+            ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !assigned(name))
+                || matches!(t, "$?" | "$LASTEXITCODE" | "$env:PATH")
+                || t == "$_"
+                || t.starts_with("$_.")
+        };
+        let expands = stripped.split([';', '|', '&', '(', ')', '\n']).any(|segment| {
+            segment.split_whitespace().next().is_some_and(|t| {
+                let t = t.trim_start_matches([';', '|', '&', '(', ')']);
+                has_expansion(t) && !t.starts_with("$'") && !safe(t) && !t.contains('=')
+            })
         });
         let outside = tokens.iter().map(|t| t.trim_start_matches(['"', '\'', ';', '|', '&', '(', ')'])).any(|t| {
             t.starts_with(['/', '~'])
@@ -2476,7 +2486,9 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
         // a path keeps the body in the check.
         let selects = words.iter().any(|word| {
             let word = word.trim_start_matches(['>', ';', '&', '|', '(', ')']).trim_matches(['"', '\'']);
-            word != target && !word.starts_with("<<") && word.contains(['*', '?', '[', '{', '$', '`']) && (word.contains(['/', '.']) || word.starts_with('$'))
+            word != target
+                && !word.starts_with("<<")
+                && (word.contains(['*', '?', '[']) || (word.contains(['{', '$', '`']) && (word.contains(['/', '.']) || word.starts_with('$'))))
         });
         if selects {
             return command.to_string();
@@ -2629,8 +2641,13 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
             && has_expansion(&word.text)
-            && !word.text.starts_with("$'")
-            && !["$HOME", "$PATH", "$PWD", "$USER", "$SHELL", "$TERM", "$LANG", "$IFS"].iter().any(|safe| word.text.starts_with(safe))
+            && !word.raw.starts_with("$'")
+            && !["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"]
+                .iter()
+                .any(|name| word.text == format!("${name}") && !words.iter().any(|w| w.text.starts_with(&format!("{name}=")) || w.text == *name))
+            && !matches!(word.text.as_str(), "$?" | "$LASTEXITCODE")
+            && word.text != "$_"
+            && !word.text.starts_with("$_.")
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
@@ -5201,6 +5218,10 @@ mod tests {
             ("Bash", "ls /usr/lib;echo $HOME"),
             ("Bash", "grep -n $'\\t' /etc/hosts"),
             ("Bash", "printf $'a\\tb\\n' > app/out.txt"),
+            ("Bash", "grep -q foo /etc/hosts;echo $?"),
+            ("PowerShell", "ls C:/x;echo $LASTEXITCODE"),
+            ("Bash", "for f in /var/log/*.log;do wc -l $f;done"),
+            ("PowerShell", "Get-ChildItem C:/logs | ForEach-Object { $_.Name;$_.Length }"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -5289,6 +5310,11 @@ mod tests {
             ("Bash", "&$X /c/Users"),
             ("PowerShell", "Write-Output 'C:/example' ;$f.ToString('x')"),
             ("PowerShell", "echo 'a\u{2019}; $f = Get-Item C:/Users/me/victim.txt; $f.Delete(); echo \u{2018}b'"),
+            ("Bash", "printf -v X '\\162\\155' ; $IFS$X -rf /c/Users/victim"),
+            ("Bash", "printf -v USERX '\\162\\155' ; $USERX -rf /c/Users/victim"),
+            ("Bash", "printf -v HOME '\\162\\155' ; $HOME -rf /c/Users/victim"),
+            ("Bash", "cat > f <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\n. ?"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\ncd app && . ??????"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
