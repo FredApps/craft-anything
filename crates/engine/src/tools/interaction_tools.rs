@@ -2149,7 +2149,7 @@ fn has_ambiguous_escape(command: &str) -> bool {
 fn has_ambiguous_quote(command: &str) -> bool {
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|next| *next == '"' || *next == '\'') {
+        if (c == '\\' && chars.peek().is_some_and(|next| *next == '"' || *next == '\'')) || (c == '$' && chars.peek() == Some(&'\'')) {
             return true;
         }
     }
@@ -2257,12 +2257,24 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     if names(command) || names(&joined) {
         return true;
     }
+    // Lexically ambiguous quoting (`$'…'`, `\'`, `\;`, `\"`) reads differently in Bash
+    // and PowerShell, and the tool name does not always say which shell runs it. Where an
+    // expansion and an outside path are both present, refuse rather than trust either
+    // reading to have placed the statement boundaries right.
+    if ["$'", "\\'", "\\;", "\\\""].iter().any(|mark| command.contains(mark)) {
+        let tokens: Vec<&str> = command.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
+        let expands = tokens.iter().any(|t| has_expansion(t));
+        let outside = tokens.iter().any(|t| t.starts_with(['/', '~']) || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\"));
+        if expands && outside {
+            return true;
+        }
+    }
     // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
     [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
-        let words = shell_words_spoken(cmd);
+        let words = shell_words_spoken_in(cmd, powershell);
         words.iter().any(|word| names_a_delete(&word.text))
             || spells_a_find_delete(&words)
-            || expands_a_command_beside_an_outside_word(&shell_words_spoken(&without_cat_heredoc_bodies(cmd)), powershell.then_some(cmd))
+            || expands_a_command_beside_an_outside_word(&shell_words_spoken_in(&without_cat_heredoc_bodies(cmd), powershell), powershell.then_some(cmd))
     })
 }
 
@@ -2296,7 +2308,7 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
     // The quote an earlier line left open, and whether the line before ends in a `\` that joins
     // it to this one. A line that starts in either state is not read as where a command begins,
     // so a `<<` on it keeps the whole command.
-    let mut open: Option<char> = None;
+    let mut open: Option<Quote> = None;
     let mut joins = false;
     let mut lines = command.lines();
     while let Some(line) = lines.next() {
@@ -2407,30 +2419,39 @@ fn file_name_mentions(word: &str, name: &str) -> usize {
 /// outside single quotes, so `\<<` and `\"` open nothing.
 struct LineQuoting {
     heredoc: Option<usize>,
-    open: Option<char>,
+    open: Option<Quote>,
     joins: bool,
 }
 
-fn line_quoting(line: &str, mut quote: Option<char>) -> LineQuoting {
-    // `$` stands for a Bash ANSI-C quote (`$'…'`), where a backslash escapes the next
-    // character, so `\'` does not close it as it would a plain single quote.
+/// A quote a shell reading is inside. ANSI-C (`$'…'`, Bash only) is its own kind, not a
+/// sentinel character: a backslash escapes the next character there, so `\'` does not
+/// close it as it would a plain single quote.
+#[derive(Clone, Copy, PartialEq)]
+enum Quote {
+    Single,
+    Double,
+    AnsiC,
+}
+
+fn line_quoting(line: &str, mut quote: Option<Quote>) -> LineQuoting {
     let mut heredoc = None;
     let mut joins = false;
     let mut chars = line.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         match quote {
-            Some('$') if c == '\'' => quote = None,
-            Some(q) if c == q => quote = None,
-            Some('\'') => {}
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(Quote::Single) => {}
             Some(_) if c == '\\' => {
                 chars.next();
             }
             Some(_) => {}
             None if c == '$' && chars.peek().is_some_and(|&(_, next)| next == '\'') => {
                 chars.next();
-                quote = Some('$');
+                quote = Some(Quote::AnsiC);
             }
-            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
             None if c == '\\' => joins = chars.next().is_none(),
             None if c == '<' && heredoc.is_none() && chars.peek().is_some_and(|&(_, next)| next == '<') => heredoc = Some(at),
             None => {}
@@ -2641,7 +2662,7 @@ fn windows_normalizes(path: &str) -> bool {
 /// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
 /// Windows too); cmd keeps it as a separator.
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool, powershell: bool) -> bool {
-    let words = shell_words_spoken(command);
+    let words = shell_words_spoken_in(command, powershell);
     let text_delete = spells_a_delete(command, powershell);
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
@@ -2990,18 +3011,26 @@ fn removes_a_backslash(word: &ShellWord) -> bool {
 /// space (`a\ b`) stay in one argument, so a path with spaces is checked whole. A backslash before
 /// anything else is kept as it is (Windows paths).
 fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
+    shell_words_spoken_in(command, false)
+}
+
+/// The same reading for a named shell: PowerShell has no ANSI-C quote and its backslash
+/// escapes nothing (its escape is a backtick), so `$'…'`, `\'` and `\;` there are a
+/// variable, a path character and a statement separator, not Bash quoting. Reading them
+/// the Bash way would hide what follows from the delete guard.
+fn shell_words_spoken_in(command: &str, powershell: bool) -> Vec<ShellWord> {
     let mut words: Vec<ShellWord> = Vec::new();
     let mut word = String::new();
     let mut raw = String::new();
     let mut quoted = false;
     let mut escaped = false;
     let mut started = false;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<Quote> = None;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
-            // `$` stands for a Bash ANSI-C quote (`$'…'`), where `\'` is text, not the end.
-            Some('$') if c == '\\' => {
+            // In a Bash ANSI-C quote (`$'…'`) `\'` is text, not the end.
+            Some(Quote::AnsiC) if c == '\\' => {
                 word.push(c);
                 raw.push(c);
                 if let Some(n) = chars.next() {
@@ -3009,11 +3038,11 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
                     raw.push(n);
                 }
             }
-            Some('$') if c == '\'' => {
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => {
                 quote = None;
                 raw.push(c);
             }
-            Some(q) if c == q => {
+            Some(Quote::Double) if c == '"' => {
                 quote = None;
                 raw.push(c);
             }
@@ -3021,21 +3050,21 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
                 word.push(c);
                 raw.push(c);
             }
-            None if c == '$' && chars.peek() == Some(&'\'') => {
+            None if !powershell && c == '$' && chars.peek() == Some(&'\'') => {
                 chars.next();
-                quote = Some('$');
+                quote = Some(Quote::AnsiC);
                 quoted = true;
                 started = true;
                 word.push(c);
                 raw.push_str("$'");
             }
             None if c == '"' || c == '\'' => {
-                quote = Some(c);
+                quote = Some(if c == '"' { Quote::Double } else { Quote::Single });
                 quoted = true;
                 started = true;
                 raw.push(c);
             }
-            None if c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
+            None if !powershell && c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
                 raw.push(c);
                 if let Some(n) = chars.next() {
                     word.push(n);
@@ -3045,7 +3074,10 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             }
             // An escaped metacharacter is text (`\'` opens no quote, `\;` ends no statement);
             // a backslash before anything else stays, so Windows paths keep theirs.
-            None if c == '\\' && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '$' | '`' | '#')) => {
+            None if !powershell
+                && c == '\\'
+                && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '$' | '`' | '#')) =>
+            {
                 word.push(c);
                 raw.push(c);
                 if let Some(n) = chars.next() {
@@ -5055,6 +5087,7 @@ mod tests {
             ("Bash", "cat <<'E' > app/c.txt\n$x /etc/hosts\nE"),
             // A short target inside an unrelated word is not the file named again.
             ("Bash", "cat > a <<'E'\n$x /etc/hosts\nE"),
+            ("Bash", "echo $'a\\'b'; ls app"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -5112,6 +5145,11 @@ mod tests {
             // A later mention glued to an operator still names the written file.
             ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/run.sh; echo done"),
             ("Bash", "cat > run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nS=run.sh; . \"./$S\""),
+            // PowerShell has no ANSI-C quote and its backslash escapes nothing, so `\;`
+            // still separates statements and `$'…'` is no Bash string there.
+            ("PowerShell", "$t = 'x' \\;$f.Delete(); ls C:/Users"),
+            ("PowerShell", "echo $'\\'; $f.Delete(); ls C:/Users"),
+            ("Bash", "echo \\' ; $X /c/Users"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
