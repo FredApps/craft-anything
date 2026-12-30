@@ -2255,9 +2255,7 @@ fn ambiguous_lexical(text: &str) -> bool {
                 chars.next();
             }
             Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
-            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => {
-                chars.next();
-            }
+            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => return true,
             Some(Quote::Double) if c == '"' => quote = None,
             Some(_) => {}
             None if c == '$' && chars.peek() == Some(&'\'') => return true,
@@ -2695,12 +2693,13 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 || words
                     .get(i + 1)
                     .is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}")))
-            && {
-                let text = word.text.split(';').next().unwrap_or(&word.text);
-                ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
+            && word.text.split(';').all(|text| {
+                text.is_empty()
+                    || text == "}"
+                    || ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
                     || matches!(text, "$?" | "$LASTEXITCODE")
                     || reads_a_property(text)
-            }
+            })
     };
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
@@ -5453,6 +5452,7 @@ mod tests {
             ("Bash", "echo $(A=1 $X -rf /c/Users/victim)"),
             ("Bash", "true&&setsid $X -rf /c/Users/victim"),
             ("Bash", "true&&. $X /c/Users"),
+            ("Cmd", r##"echo "a\" & %X% C:/Users & echo \""##),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
