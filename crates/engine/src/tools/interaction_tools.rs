@@ -2277,6 +2277,12 @@ fn glued_semicolon(text: &str) -> bool {
     chars.windows(3).any(|w| w[1] == ';' && !w[0].is_whitespace() && !w[2].is_whitespace())
 }
 
+/// Whether a statement separator leads the command or a line (`;$f.Delete(…)`), where
+/// the word reading has no previous word to place the boundary against.
+fn leading_separator(text: &str) -> bool {
+    text.lines().any(|line| line.trim_start().starts_with([';', '|', '&']))
+}
+
 /// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
 /// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
 /// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
@@ -2297,7 +2303,7 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     // expansion and an outside path are both present, refuse rather than trust either
     // reading to have placed the statement boundaries right.
     let stripped = without_cat_heredoc_bodies(command);
-    if ambiguous_lexical(&stripped) || glued_semicolon(&stripped) {
+    if ambiguous_lexical(&stripped) || glued_semicolon(&stripped) || leading_separator(&stripped) {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
         let expands = tokens.iter().any(|t| has_expansion(t));
         let outside =
@@ -2587,7 +2593,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     };
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
-        (i == 0 || separator(&words[i - 1]) || (!word.quoted && word.text.starts_with(';')))
+        (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
             && has_expansion(&word.text)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
@@ -2727,7 +2733,14 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
     // Bash joins a backslash line continuation, except in a comment, and cmd doesn't; where the
     // command's words and folders land can't be known, so refuse rather than guess. The same goes
     // for any command the word reading may not see whole.
-    if has_ambiguous_quote(command) || has_ambiguous_escape(command) || command.contains("\\\n") || hides_commands(command, &words) {
+    if has_ambiguous_quote(command)
+        || has_ambiguous_escape(command)
+        || ambiguous_lexical(command)
+        || glued_semicolon(command)
+        || leading_separator(command)
+        || command.contains("\\\n")
+        || hides_commands(command, &words)
+    {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -5231,6 +5244,14 @@ mod tests {
             ("PowerShell", "$t='x';$f.Delete('C:/Users/x')"),
             ("PowerShell", "$t = 'x';$f.Delete(); ls C:/Users"),
             ("Bash", "echo 'x';$X /c/Users"),
+            // A leading separator and mixed quoted fragments place no boundary either.
+            ("PowerShell", ";$f.Delete('C:/Users/x')"),
+            ("Bash", ";$X /c/Users"),
+            ("Bash", "echo 'a'\"b\";$X /c/Users"),
+            ("PowerShell", "echo 'a'\"b\";$f.Delete('C:/Users/x')"),
+            ("Bash", "|$X /c/Users"),
+            ("Bash", "&$X /c/Users"),
+            ("PowerShell", "Write-Output 'C:/example' ;$f.ToString('x')"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
