@@ -2696,7 +2696,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                     .get(i + 1)
                     .is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}")))
             && {
-                let text = if ends_a_statement(word) { word.text.strip_suffix(';').unwrap_or(&word.text) } else { &word.text };
+                let text = word.text.split(';').next().unwrap_or(&word.text);
                 ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
                     || matches!(text, "$?" | "$LASTEXITCODE")
                     || reads_a_property(text)
@@ -2717,7 +2717,8 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 && (powershell.is_some() || i < 2 || separator(&words[i - 2]) || words[i - 1].text.contains([';', '|', '(', '&'])))
             || word.raw.starts_with([';', '|', '&'])
             || word.raw.contains("$($")
-            || word.raw.contains("`$"))
+            || word.raw.contains("`$")
+            || ["|$", "&$", ";$"].iter().any(|op| word.raw.contains(op)))
             && has_expansion(&word.text)
             && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
