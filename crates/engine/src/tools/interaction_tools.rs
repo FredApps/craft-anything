@@ -2685,7 +2685,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 || separator(&words[i - 1])
                 || (0..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
                     .last()
-                    .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1])))
+                    .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))))
                 || word.raw.starts_with([';', '|', '&'])
                 || word.raw.contains("$($")
                 || word.raw.contains("`$"))
@@ -5419,6 +5419,8 @@ mod tests {
             ("Bash", "A=1 B=2 $X -rf /c/Users/victim"),
             ("Bash", "echo x; (A=1 $X -rf /c/Users/victim)"),
             ("Bash", "true&&A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo hi;A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo $(A=1 $X -rf /c/Users/victim)"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
