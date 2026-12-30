@@ -2242,6 +2242,34 @@ fn names_a_shell(word: &str) -> bool {
     )
 }
 
+/// Whether the text holds quoting the shells read differently: an ANSI-C opener, or a
+/// backslash before a quote or semicolon outside the quote that would make it plain
+/// text. An escaped double quote inside double quotes (`"{\"a\":1}"`) is ordinary
+/// JSON spelling in either shell and is not ambiguous.
+fn ambiguous_lexical(text: &str) -> bool {
+    let mut quote: Option<Quote> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => {
+                chars.next();
+            }
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '$' && chars.peek() == Some(&'\'') => return true,
+            None if c == '\\' && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';')) => return true,
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None => {}
+        }
+    }
+    false
+}
+
 /// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
 /// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
 /// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
@@ -2262,7 +2290,7 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     // expansion and an outside path are both present, refuse rather than trust either
     // reading to have placed the statement boundaries right.
     let stripped = without_cat_heredoc_bodies(command);
-    if ["$'", "\\'", "\\;"].iter().any(|mark| stripped.contains(mark)) {
+    if ambiguous_lexical(&stripped) {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
         let expands = tokens.iter().any(|t| has_expansion(t));
         let outside =
@@ -2395,66 +2423,19 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
         if mentions > written {
             return command.to_string();
         }
-        // A glob or an expansion can name the written file without spelling it
-        // (`. app/ru*.sh`, `. ./r${E}un.sh`, `for f in *.sh; do . "$f"; done`).
+        // A glob, a brace expansion or a variable can name the written file without
+        // spelling it (`. app/ru*.sh`, `. app/{run,x}.sh`, `F=run; . app/$F.sh`), and
+        // the text alone cannot say what they expand to, so any such word that could be
+        // a path keeps the body in the check.
         let selects = words.iter().any(|word| {
             let word = word.trim_start_matches(['>', ';', '&', '|', '(', ')']).trim_matches(['"', '\'']);
-            if word == target || word.starts_with("<<") {
-                return false;
-            }
-            let base = word.rsplit('/').next().unwrap_or(word);
-            (base.contains(['*', '?', '[']) && (wildcard_match(base, name) || wildcard_match(word, target)))
-                || (base.contains('$') && name.len() >= 2 && base.split(['$', '{', '}']).any(|part| part.len() >= 2 && name.contains(part)))
+            word != target && !word.starts_with("<<") && word.contains(['*', '?', '[', '{', '$', '`']) && (word.contains(['/', '.']) || word.starts_with('$'))
         });
         if selects {
             return command.to_string();
         }
     }
     stripped
-}
-
-/// Whether a shell glob (`*`, `?`, `[…]` read as any one character) matches `text`.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
-    let (mut star, mut retry) = (None, 0);
-    while ti < t.len() {
-        match p.get(pi) {
-            Some('*') => {
-                star = Some(pi);
-                pi += 1;
-                retry = ti;
-            }
-            Some('?') => {
-                pi += 1;
-                ti += 1;
-            }
-            Some('[') => {
-                // An unclosed class matches nothing more; never run past the pattern.
-                match p[pi..].iter().position(|&c| c == ']') {
-                    Some(close) => {
-                        pi += close + 1;
-                        ti += 1;
-                    }
-                    None => return false,
-                }
-            }
-            Some(&c) if c == t[ti] => {
-                pi += 1;
-                ti += 1;
-            }
-            _ => match star {
-                Some(sp) => {
-                    pi = sp + 1;
-                    retry += 1;
-                    ti = retry;
-                }
-                None => return false,
-            },
-        }
-    }
-    pi >= p.len() || p[pi..].iter().all(|&c| c == '*')
 }
 
 /// How many times `name` occurs in `word` as a whole file name: a file-name character
@@ -3094,6 +3075,16 @@ fn shell_words_spoken_in(command: &str, powershell: bool) -> Vec<ShellWord> {
     while let Some(c) = chars.next() {
         match quote {
             // In a Bash ANSI-C quote (`$'…'`) `\'` is text, not the end.
+            // In POSIX double quotes a backslash escapes the next character (`\"` is a
+            // literal quote, not the end); PowerShell keeps the backslash.
+            Some(Quote::Double) if !powershell && c == '\\' => {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+            }
             Some(Quote::AnsiC) if c == '\\' => {
                 word.push(c);
                 raw.push(c);
@@ -5226,6 +5217,9 @@ mod tests {
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[r]un.sh"),
             // An unclosed glob class must not panic the matcher; the mention is judged.
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[run.sh"),
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/{run,x}.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nF=run; G=sh; . app/$F.$G"),
+            ("Bash", "echo \\\"; echo \"\\\"\" ; X=$(printf '\\162\\155') ; $X /home/user/victim.txt"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
