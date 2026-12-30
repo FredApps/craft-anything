@@ -2335,7 +2335,8 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
         // spelling the lexer does not join, so none of those names are excused then. `$_` is
         // Bash's last argument, never excused; in PowerShell only a plain property read is.
         let plain: String = stripped.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
-        let reassigns = plain.contains('=') || ["printf","read","mapfile","readarray","getopts","Set-Variable","New-Variable"].iter().any(|n| plain.contains(n));
+        let reassigns =
+            plain.contains('=') || ["printf", "read", "mapfile", "readarray", "getopts", "Set-Variable", "New-Variable"].iter().any(|n| plain.contains(n));
         let safe = |t: &str| {
             ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !reassigns)
                 || matches!(t, "$?" | "$LASTEXITCODE" | "$env:PATH")
@@ -2637,15 +2638,38 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             || (!word.quoted
                 && matches!(
                     tail.to_ascii_lowercase().as_str(),
-                    "{" | "then" | "do" | "else" | "if" | "elif" | "while" | "until" | "!" | "nohup" | "eval" | "command" | "exec" | "env"
-                        | "nice" | "sudo" | "time" | "timeout" | "setsid" | "coproc" | "doas" | "chroot" | "stdbuf" | "&"
+                    "{" | "then"
+                        | "do"
+                        | "else"
+                        | "if"
+                        | "elif"
+                        | "while"
+                        | "until"
+                        | "!"
+                        | "nohup"
+                        | "eval"
+                        | "command"
+                        | "exec"
+                        | "env"
+                        | "nice"
+                        | "sudo"
+                        | "time"
+                        | "timeout"
+                        | "setsid"
+                        | "coproc"
+                        | "doas"
+                        | "chroot"
+                        | "stdbuf"
+                        | "&"
                 ))
     };
     let assignment = |word: &ShellWord| {
         let tail = word.text.rsplit([';', '|', '(', ')', '\n', '&']).next().unwrap_or("");
         !word.quoted
             && tail.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                !name.is_empty()
+                    && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             })
     };
     let reaches = |word: &ShellWord| {
@@ -2657,10 +2681,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     let reassigns = words.iter().any(|w| {
         w.text.contains('=')
             || w.text.contains("printf")
-            || matches!(
-                w.text.to_ascii_lowercase().as_str(),
-                "read" | "mapfile" | "readarray" | "getopts" | "set-variable" | "new-variable" | "sv"
-            )
+            || matches!(w.text.to_ascii_lowercase().as_str(), "read" | "mapfile" | "readarray" | "getopts" | "set-variable" | "new-variable" | "sv")
     });
     // A bare variable or property read is a printed value only in PowerShell, only as the
     // whole statement, and not when `&` or `.` runs it; a POSIX shell runs it as a program.
@@ -2682,19 +2703,23 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0
-                || separator(&words[i - 1])
-                || (0..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
-                    .last()
-                    .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))))
-                || (words[i - 1].text.rsplit([';', '|', '(', ')', '&']).next() == Some(".")
-                    && (powershell.is_some() || i < 2 || separator(&words[i - 2]) || words[i - 1].text.contains([';', '|', '(', '&'])))
-                || word.raw.starts_with([';', '|', '&'])
-                || word.raw.contains("$($")
-                || word.raw.contains("`$"))
-            && has_expansion(&word.text)
-            && !printed_value(i, word)
-            && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
-            && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+            || separator(&words[i - 1])
+            || (0..i)
+                .rev()
+                .take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
+                .last()
+                .is_some_and(|k| {
+                    k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))
+                }))
+            || (words[i - 1].text.rsplit([';', '|', '(', ')', '&']).next() == Some(".")
+                && (powershell.is_some() || i < 2 || separator(&words[i - 2]) || words[i - 1].text.contains([';', '|', '(', '&'])))
+            || word.raw.starts_with([';', '|', '&'])
+            || word.raw.contains("$($")
+            || word.raw.contains("`$")
+                && has_expansion(&word.text)
+                && !printed_value(i, word)
+                && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
+                && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
 }
 
