@@ -158,7 +158,10 @@ mod tests {
         let slice = br#"{"steps": [{"step": "move", "passed": false, "detail": "no player in the level"}, {"step": "hud", "passed": true}]}"#;
         let (ok, note) = verdict(slice);
         assert!(!ok);
-        assert!(note.contains("2 of 3 applicable steps don't pass (move") && note.contains("move: the player moves, failed (no player in the level)"), "{note}");
+        assert!(
+            note.contains("2 of 3 applicable steps don't pass (move") && note.contains("move: the player moves, failed (no player in the level)"),
+            "{note}"
+        );
         assert!(note.contains("act: the player's main action works, not tested") && !note.contains("hud:"), "{note}");
 
         for bad in [&b"not json"[..], br#"{"version": 1}"#, br#"{"steps": [{"step": "move"}]}"#] {
