@@ -2257,14 +2257,16 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     if names(command) || names(&joined) {
         return true;
     }
-    // Lexically ambiguous quoting (`$'…'`, `\'`, `\;`, `\"`) reads differently in Bash
+    // Lexically ambiguous quoting (`$'…'`, `\'`, `\;`) reads differently in Bash
     // and PowerShell, and the tool name does not always say which shell runs it. Where an
     // expansion and an outside path are both present, refuse rather than trust either
     // reading to have placed the statement boundaries right.
-    if ["$'", "\\'", "\\;", "\\\""].iter().any(|mark| command.contains(mark)) {
-        let tokens: Vec<&str> = command.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
+    let stripped = without_cat_heredoc_bodies(command);
+    if ["$'", "\\'", "\\;"].iter().any(|mark| stripped.contains(mark)) {
+        let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
         let expands = tokens.iter().any(|t| has_expansion(t));
-        let outside = tokens.iter().any(|t| t.starts_with(['/', '~']) || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\"));
+        let outside =
+            tokens.iter().map(|t| t.trim_start_matches(['"', '\''])).any(|t| t.starts_with(['/', '~']) || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\"));
         if expands && outside {
             return true;
         }
@@ -2292,7 +2294,8 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
 /// (which may then be run or read back) keeps every body.
 fn without_cat_heredoc_bodies(command: &str) -> String {
     // A plain path `cat` may write to: no expansion, substitution or routing in it.
-    let plain_target = |target: &str| !target.is_empty() && target.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    let plain_target =
+        |target: &str| !target.is_empty() && !target.ends_with('/') && target.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
     // The file a plain `cat` redirection writes to, from the words on one side of the `<<`:
     // `cat > f`, `cat >>f`, or the `> f` after the delimiter.
     let redirect_target = |words: &[&str]| -> Option<String> {
@@ -2392,13 +2395,71 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
         if mentions > written {
             return command.to_string();
         }
+        // A glob or an expansion can name the written file without spelling it
+        // (`. app/ru*.sh`, `. ./r${E}un.sh`, `for f in *.sh; do . "$f"; done`).
+        let selects = words.iter().any(|word| {
+            let word = word.trim_start_matches(['>', ';', '&', '|', '(', ')']).trim_matches(['"', '\'']);
+            if word == target || word.starts_with("<<") {
+                return false;
+            }
+            let base = word.rsplit('/').next().unwrap_or(word);
+            (base.contains(['*', '?', '[']) && (wildcard_match(base, name) || wildcard_match(word, target)))
+                || (base.contains('$') && name.len() >= 2 && base.split(['$', '{', '}']).any(|part| part.len() >= 2 && name.contains(part)))
+        });
+        if selects {
+            return command.to_string();
+        }
     }
     stripped
+}
+
+/// Whether a shell glob (`*`, `?`, `[…]` read as any one character) matches `text`.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut retry) = (None, 0);
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some(pi);
+                pi += 1;
+                retry = ti;
+            }
+            Some('?') => {
+                pi += 1;
+                ti += 1;
+            }
+            Some('[') => {
+                while pi < p.len() && p[pi] != ']' {
+                    pi += 1;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            Some(&c) if c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some(sp) => {
+                    pi = sp + 1;
+                    retry += 1;
+                    ti = retry;
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 /// How many times `name` occurs in `word` as a whole file name: a file-name character
 /// (alphanumeric, `_`, `-`, `.`) beside it makes it part of a longer name, not a mention.
 fn file_name_mentions(word: &str, name: &str) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
     let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
     let mut count = 0;
     let mut rest = word;
@@ -5088,6 +5149,8 @@ mod tests {
             // A short target inside an unrelated word is not the file named again.
             ("Bash", "cat > a <<'E'\n$x /etc/hosts\nE"),
             ("Bash", "echo $'a\\'b'; ls app"),
+            ("Bash", "cat > app/x.js <<'E'\nconst s = \\\"${name}\\\"; // see /etc/hosts\nE"),
+            ("Bash", "curl -d \"{\\\"a\\\":\\\"$A\\\"}\" -o /dev/null"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -5150,6 +5213,13 @@ mod tests {
             ("PowerShell", "$t = 'x' \\;$f.Delete(); ls C:/Users"),
             ("PowerShell", "echo $'\\'; $f.Delete(); ls C:/Users"),
             ("Bash", "echo \\' ; $X /c/Users"),
+            (
+                "Cmd",
+                "echo $'\\' & %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command \"[IO.File]::Delete($env:USERPROFILE+[char]92+[char]120)\" & echo \"C:/Users\" '",
+            ),
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/ru*.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. ./r${E}un.sh"),
+            ("Bash", "cat > app/ <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
