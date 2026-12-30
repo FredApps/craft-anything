@@ -52,14 +52,17 @@ pub fn claims(bytes: &[u8]) -> Vec<Claim> {
         .iter()
         .filter_map(|(step, shows)| {
             let title = format!("In play, {shows}");
-            match report.steps.iter().find(|s| s.step.trim().eq_ignore_ascii_case(step)) {
-                Some(s) if !s.applicable => None,
-                Some(s) => Some(Claim::new(
+            let entries: Vec<_> = report.steps.iter().filter(|s| s.step.trim().eq_ignore_ascii_case(step)).collect();
+            match entries.as_slice() {
+                [s] if !s.applicable && !s.detail.trim().is_empty() => None,
+                [s] if !s.applicable => Some(Claim::new(title, false, "marked not applicable without saying why")),
+                [_, _, ..] => Some(Claim::new(title, false, "reported more than once")),
+                [s] => Some(Claim::new(
                     title,
                     s.passed,
                     if s.detail.trim().is_empty() { "the self-test says it failed".into() } else { s.detail.trim().to_string() },
                 )),
-                None => Some(Claim::new(title, false, "not tested")),
+                [] => Some(Claim::new(title, false, "not tested")),
             }
         })
         .collect();
@@ -88,14 +91,23 @@ pub fn verdict(bytes: &[u8]) -> (bool, String) {
     let named = |step: &str, detail: &str| if detail.trim().is_empty() { step.to_string() } else { format!("{step} ({})", detail.trim()) };
     let (mut played, mut not, mut failing, mut na) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (step, shows) in CORE_LOOP {
-        match report.steps.iter().find(|s| s.step.trim().eq_ignore_ascii_case(step)) {
-            Some(s) if !s.applicable => na.push(named(step, &s.detail)),
-            Some(s) if s.passed => played.push(named(step, &s.detail)),
-            Some(s) => {
+        let entries: Vec<_> = report.steps.iter().filter(|s| s.step.trim().eq_ignore_ascii_case(step)).collect();
+        match entries.as_slice() {
+            [s] if !s.applicable && !s.detail.trim().is_empty() => na.push(named(step, &s.detail)),
+            [s] if !s.applicable => {
+                failing.push(step);
+                not.push(format!("{step}: {shows}, marked not applicable without saying why"))
+            }
+            [_, _, ..] => {
+                failing.push(step);
+                not.push(format!("{step}: {shows}, reported more than once"))
+            }
+            [s] if s.passed => played.push(named(step, &s.detail)),
+            [s] => {
                 failing.push(step);
                 not.push(format!("{step}: {shows}, failed{}", if s.detail.trim().is_empty() { String::new() } else { format!(" ({})", s.detail.trim()) }))
             }
-            None => {
+            [] => {
                 failing.push(step);
                 not.push(format!("{step}: {shows}, not tested"))
             }
@@ -169,7 +181,7 @@ mod tests {
 
     #[test]
     fn a_self_test_with_nothing_applicable_fails() {
-        let none = br#"{"steps": [{"step": "move", "passed": false, "applicable": false, "detail": "no player"}, {"step": "act", "passed": false, "applicable": false}, {"step": "hud", "passed": false, "applicable": false, "detail": "no screen info"}]}"#;
+        let none = br#"{"steps": [{"step": "move", "passed": false, "applicable": false, "detail": "no player"}, {"step": "act", "passed": false, "applicable": false, "detail": "nothing to do"}, {"step": "hud", "passed": false, "applicable": false, "detail": "no screen info"}]}"#;
         let (ok, note) = verdict(none);
         assert!(!ok && note.contains("nothing applicable") && note.contains("at least one core-loop step must apply"), "{note}");
         assert!(note.contains("move (no player)") && note.contains("hud (no screen info)"), "{note}");
@@ -200,6 +212,18 @@ mod tests {
         let printer = br#"{"steps": [{"step": "move", "passed": false, "applicable": false, "detail": "no player"}, {"step": "act", "passed": true}, {"step": "hud", "passed": true}, {"step": "reload", "passed": false, "applicable": false, "detail": "no ammo"}]}"#;
         let titles: Vec<String> = claims(printer).into_iter().map(|c| c.title).collect();
         assert_eq!(titles, ["In play, the player's main action works", "In play, the on-screen information is drawn"], "neither held nor failed");
+    }
+
+    #[test]
+    fn a_not_applicable_step_without_a_reason_and_a_duplicate_step_fail() {
+        let blank = br#"{"steps": [{"step": "move", "passed": false, "applicable": false, "detail": "  "}, {"step": "act", "passed": true}, {"step": "hud", "passed": true}]}"#;
+        let (ok, note) = verdict(blank);
+        assert!(!ok && note.contains("marked not applicable without saying why"), "{note}");
+        assert!(claims(blank).iter().any(|c| !c.passed && c.detail.contains("without saying why")));
+        let dup = br#"{"steps": [{"step": "move", "passed": false, "applicable": false, "detail": "no player"}, {"step": "Move", "passed": true}, {"step": "act", "passed": true}, {"step": "hud", "passed": true}]}"#;
+        let (ok, note) = verdict(dup);
+        assert!(!ok && note.contains("reported more than once"), "{note}");
+        assert!(claims(dup).iter().any(|c| !c.passed && c.detail.contains("more than once")));
     }
 
     #[test]
