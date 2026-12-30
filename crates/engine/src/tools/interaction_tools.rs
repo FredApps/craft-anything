@@ -2642,8 +2642,9 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 ))
     };
     let assignment = |word: &ShellWord| {
+        let tail = word.text.rsplit([';', '|', '(', ')', '\n', '&']).next().unwrap_or("");
         !word.quoted
-            && word.text.split_once('=').is_some_and(|(name, _)| {
+            && tail.split_once('=').is_some_and(|(name, _)| {
                 !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             })
     };
@@ -2682,7 +2683,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0
                 || separator(&words[i - 1])
-                || (1..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
+                || (0..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
                     .last()
                     .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1])))
                 || word.raw.starts_with([';', '|', '&'])
@@ -5416,6 +5417,8 @@ mod tests {
             ("Bash", "echo $($X -rf /c/Users/victim)"),
             ("Bash", "timeout 5 $X -rf /c/Users/victim"),
             ("Bash", "A=1 B=2 $X -rf /c/Users/victim"),
+            ("Bash", "echo x; (A=1 $X -rf /c/Users/victim)"),
+            ("Bash", "true&&A=1 $X -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
