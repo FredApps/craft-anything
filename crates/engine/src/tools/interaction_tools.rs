@@ -2270,6 +2270,13 @@ fn ambiguous_lexical(text: &str) -> bool {
     false
 }
 
+/// Whether a semicolon is glued inside a word (`'x';$f.Delete(…)`), where the word
+/// reading cannot place the statement boundary it makes in either shell.
+fn glued_semicolon(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(3).any(|w| w[1] == ';' && !w[0].is_whitespace() && !w[2].is_whitespace())
+}
+
 /// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
 /// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
 /// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
@@ -2290,7 +2297,7 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     // expansion and an outside path are both present, refuse rather than trust either
     // reading to have placed the statement boundaries right.
     let stripped = without_cat_heredoc_bodies(command);
-    if ambiguous_lexical(&stripped) {
+    if ambiguous_lexical(&stripped) || glued_semicolon(&stripped) {
         let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
         let expands = tokens.iter().any(|t| has_expansion(t));
         let outside =
@@ -5220,6 +5227,10 @@ mod tests {
             ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/{run,x}.sh"),
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nF=run; G=sh; . app/$F.$G"),
             ("Bash", "echo \\\"; echo \"\\\"\" ; X=$(printf '\\162\\155') ; $X /home/user/victim.txt"),
+            // A semicolon glued after a quoted value still starts the next statement.
+            ("PowerShell", "$t='x';$f.Delete('C:/Users/x')"),
+            ("PowerShell", "$t = 'x';$f.Delete(); ls C:/Users"),
+            ("Bash", "echo 'x';$X /c/Users"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
