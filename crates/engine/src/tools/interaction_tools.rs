@@ -2638,7 +2638,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 && matches!(
                     tail.to_ascii_lowercase().as_str(),
                     "{" | "then" | "do" | "else" | "if" | "elif" | "while" | "until" | "!" | "nohup" | "eval" | "command" | "exec" | "env"
-                        | "nice" | "sudo" | "time" | "timeout" | "&" | "."
+                        | "nice" | "sudo" | "time" | "timeout" | "setsid" | "coproc" | "doas" | "chroot" | "stdbuf" | "&"
                 ))
     };
     let assignment = |word: &ShellWord| {
@@ -2686,6 +2686,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 || (0..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
                     .last()
                     .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))))
+                || (words[i - 1].text == "." && (powershell.is_some() || i < 2 || separator(&words[i - 2])))
                 || word.raw.starts_with([';', '|', '&'])
                 || word.raw.contains("$($")
                 || word.raw.contains("`$"))
@@ -5421,6 +5422,7 @@ mod tests {
             ("Bash", "true&&A=1 $X -rf /c/Users/victim"),
             ("Bash", "echo hi;A=1 $X -rf /c/Users/victim"),
             ("Bash", "echo $(A=1 $X -rf /c/Users/victim)"),
+            ("Bash", "true&&setsid $X -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
@@ -5434,6 +5436,7 @@ mod tests {
             ("PowerShell", "sv Foo 'x'; ls C:/example"),
             ("Bash", "cmake -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS .."),
             ("Bash", "cd $(dirname $0)/.. && make"),
+            ("Bash", "tar -czf /tmp/out.tgz -C . $FILES"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
