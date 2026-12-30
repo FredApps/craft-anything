@@ -2630,8 +2630,13 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     let separator = |word: &ShellWord| {
         word.newline_after
             || ends_a_statement(word)
-            || (!word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']))
-            || (powershell.is_some() && !word.quoted && word.text == ".")
+            || (!word.quoted && word.text.ends_with([';', '|', '(', ')', '\n', '&']))
+            || (!word.quoted
+                && matches!(
+                    word.text.to_ascii_lowercase().as_str(),
+                    "{" | "then" | "do" | "else" | "!" | "nohup" | "eval" | "command" | "exec" | "env" | "nice" | "sudo" | "time" | "&" | "."
+                ))
+            || (!word.quoted && word.text.contains('=') && !word.text.starts_with('$'))
     };
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
@@ -2657,9 +2662,12 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
                 || ends_a_statement(word)
                 || word.newline_after
                 || words.get(i + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||")))
-            && (["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| word.text == format!("${name}"))
-                || matches!(word.text.as_str(), "$?" | "$LASTEXITCODE")
-                || reads_a_property(&word.text))
+            && {
+                let text = if ends_a_statement(word) { word.text.strip_suffix(';').unwrap_or(&word.text) } else { &word.text };
+                ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
+                    || matches!(text, "$?" | "$LASTEXITCODE")
+                    || reads_a_property(text)
+            }
     };
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
@@ -5382,6 +5390,10 @@ mod tests {
             ("PowerShell", "Get-ChildItem C:/logs | ForEach-Object { & $_.Name }; ls C:/Users"),
             ("PowerShell", "& $_.Name;ls C:/Users"),
             ("PowerShell", ". $_.Name; ls C:/Users"),
+            ("Bash", "echo x; { $X -rf /c/Users/victim; }"),
+            ("Bash", "echo x; if :; then $X -rf /c/Users/victim; fi"),
+            ("Bash", "echo x; A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo x; nohup $X -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
