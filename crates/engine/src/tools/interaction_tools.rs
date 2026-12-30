@@ -2365,10 +2365,22 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
     if shell_words(&stripped).iter().any(|word| names_a_shell(word)) {
         return command.to_string();
     }
-    // The file `cat` wrote named again outside its own redirection may be run or read back.
+    // The file `cat` wrote named again outside its own redirection may be run or read back,
+    // under any spelling of its path (`cd app && ./run.sh` runs `app/run.sh`), so words are
+    // compared by file name, not by the target's exact text; a short target inside an
+    // unrelated word (`a` in `cat`) is not a mention.
+    let words = shell_words(&stripped);
     for target in &targets {
         let written = targets.iter().filter(|t| *t == target).count();
-        if stripped.matches(target.as_str()).count() > written {
+        let name = target.rsplit('/').next().unwrap_or(target);
+        let mentions = words
+            .iter()
+            .filter(|word| {
+                let word = word.trim_start_matches('>').trim_start_matches("./");
+                word == target || word.rsplit('/').next() == Some(name)
+            })
+            .count();
+        if mentions > written {
             return command.to_string();
         }
     }
@@ -2480,7 +2492,8 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
     };
     words.iter().enumerate().any(|(i, word)| {
-        (i == 0 || separator(&words[i - 1]))
+        // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
+        (i == 0 || separator(&words[i - 1]) || (!word.quoted && word.text.starts_with(';')))
             && has_expansion(&word.text)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
@@ -4986,6 +4999,8 @@ mod tests {
             ("PowerShell", "\"exit $LASTEXITCODE\"; ls C:/"),
             ("Bash", "mkdir -p app/src && cat > app/README.md <<'E'\n| `--help` | prints it |\n// see /etc/hosts\nE\ncat > app/b.txt <<'E'\n`x` ../y\nE"),
             ("Bash", "cat <<'E' > app/c.txt\n$x /etc/hosts\nE"),
+            // A short target inside an unrelated word is not the file named again.
+            ("Bash", "cat > a <<'E'\n$x /etc/hosts\nE"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -5029,6 +5044,11 @@ mod tests {
             ("Bash", "$X -s \\\ncat > f <<'E'\n$Y /c/Users\nE"),
             // An escaped `;` is an argument, not a separator, so `cat` is no command there.
             ("Bash", "$X -s \\; cat > f <<'E'\n$Y /c/Users\nE"),
+            // The file `cat` wrote run later under another spelling of its path runs its body.
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\ncd app && . ./run.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\ncd app && ./run.sh"),
+            // A `;` after a space still starts the next statement.
+            ("PowerShell", "$t = 'x' ;$f.Delete(); ls C:/Users"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
