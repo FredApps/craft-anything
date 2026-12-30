@@ -2431,11 +2431,14 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
                 ti += 1;
             }
             Some('[') => {
-                while pi < p.len() && p[pi] != ']' {
-                    pi += 1;
+                // An unclosed class matches nothing more; never run past the pattern.
+                match p[pi..].iter().position(|&c| c == ']') {
+                    Some(close) => {
+                        pi += close + 1;
+                        ti += 1;
+                    }
+                    None => return false,
                 }
-                pi += 1;
-                ti += 1;
             }
             Some(&c) if c == t[ti] => {
                 pi += 1;
@@ -2451,7 +2454,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
             },
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    pi >= p.len() || p[pi..].iter().all(|&c| c == '*')
 }
 
 /// How many times `name` occurs in `word` as a whole file name: a file-name character
@@ -5220,6 +5223,9 @@ mod tests {
             ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/ru*.sh"),
             ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. ./r${E}un.sh"),
             ("Bash", "cat > app/ <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[r]un.sh"),
+            // An unclosed glob class must not panic the matcher; the mention is judged.
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[run.sh"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
