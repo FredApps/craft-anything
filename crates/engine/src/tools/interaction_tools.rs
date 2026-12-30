@@ -2639,14 +2639,33 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     };
     // As in the lexical check, any assignment or `printf` may set a known name under a spelling
     // the words do not join, so the environment names are excused only when there is neither.
-    let reassigns = words.iter().any(|w| w.text.contains('=') || w.text.contains("printf"));
+    let reassigns = words.iter().any(|w| {
+        w.text.contains('=')
+            || w.text.contains("printf")
+            || matches!(
+                w.text.to_ascii_lowercase().as_str(),
+                "read" | "mapfile" | "readarray" | "getopts" | "set-variable" | "new-variable" | "sv"
+            )
+    });
+    // A bare variable or property read is a printed value only in PowerShell, only as the
+    // whole statement, and not when `&` or `.` runs it; a POSIX shell runs it as a program.
+    let printed_value = |i: usize, word: &ShellWord| {
+        powershell.is_some()
+            && !reassigns
+            && (i == 0 || !matches!(words[i - 1].text.as_str(), "&" | "."))
+            && (i + 1 == words.len()
+                || ends_a_statement(word)
+                || word.newline_after
+                || words.get(i + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||")))
+            && (["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| word.text == format!("${name}"))
+                || matches!(word.text.as_str(), "$?" | "$LASTEXITCODE")
+                || reads_a_property(&word.text))
+    };
     words.iter().enumerate().any(|(i, word)| {
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0 || separator(&words[i - 1]) || word.raw.starts_with([';', '|', '&']))
             && has_expansion(&word.text)
-            && !["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| word.text == format!("${name}") && !reassigns)
-            && !matches!(word.text.as_str(), "$?" | "$LASTEXITCODE")
-            && !(powershell.is_some() && reads_a_property(&word.text))
+            && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
@@ -5338,6 +5357,44 @@ mod tests {
             ("Bash", "cat craft.json | tee craft.json"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::System), "{tool}: {cmd}");
+        }
+    }
+
+    /// An expansion at a statement start may name any program, so it is read as a value only where
+    /// a shell reads it that way: a POSIX shell never does there, and PowerShell does for a bare
+    /// variable or property read that is the whole statement and is not run by `&` or `.`. A name
+    /// a builtin or cmdlet sets without `=` is not read as a value at all.
+    #[test]
+    fn a_statement_start_expansion_is_a_value_only_where_a_shell_reads_one() {
+        let (_d, w) = ws();
+        let kinds = |tool: &str, cmd: &str| kinds_of(Some(&w), tool, &json!({"command": cmd}));
+        for (tool, cmd) in [
+            ("Bash", "read -r HOME <<< ls; $HOME -rf /c/Users/victim"),
+            ("Bash", "mapfile PATH < /dev/null; $PATH -rf /c/Users/victim"),
+            ("Bash", "getopts ab USER; $USER -rf /c/Users/victim"),
+            ("Bash", "echo x; $HOME -rf /c/Users/victim"),
+            ("Bash", "ls & $LANG /c/Users/victim"),
+            ("Bash", "echo x; $LASTEXITCODE -rf /c/Users/victim"),
+            ("PowerShell", "Set-Variable HOME 'C:/x'; $HOME; ls C:/Users"),
+            ("PowerShell", "sv PATH 'C:/x'; $PATH; ls C:/Users"),
+            ("PowerShell", "& $LASTEXITCODE C:/Users/victim.txt"),
+            ("PowerShell", "$LASTEXITCODE C:/Users/victim.txt"),
+            ("PowerShell", "Get-ChildItem C:/logs | ForEach-Object { & $_.Name }; ls C:/Users"),
+            ("PowerShell", "& $_.Name;ls C:/Users"),
+            ("PowerShell", ". $_.Name; ls C:/Users"),
+        ] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [
+            ("Bash", "echo x; $LASTEXITCODE"),
+            ("Bash", "cd $HOME && ls /usr/lib"),
+            ("Bash", "cp $HOME/a.txt /c/Users/example/b.txt"),
+            ("PowerShell", "$_.Name; ls C:/example"),
+            ("PowerShell", "Get-ChildItem C:/example | ForEach-Object { $_.Name }"),
+            ("PowerShell", "$LASTEXITCODE; ls C:/example"),
+            ("PowerShell", "sv Foo 'x'; ls C:/example"),
+        ] {
+            assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
     }
 }
