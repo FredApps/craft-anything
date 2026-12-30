@@ -2269,9 +2269,11 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
 /// The command without the bodies of the quoted here-documents `cat` writes to a file
 /// (`cat > f <<'E'`): the shell neither expands nor runs them, they are the file's text (#3449).
 /// Only that plain form is stripped. Anything else holding `<<` keeps the whole command, so its
-/// lines are judged as commands: a `<<` inside quotes is text, not an opener, and the lines after
-/// it still run; a body another program reads (`bash <<'E'`), or that `cat` hands to a shell
-/// (`cat <<'E' > >(bash)`, a group piped to a shell), may run; an unquoted delimiter's body
+/// lines are judged as commands: a quote an earlier line leaves open, or a `\` at a line's end
+/// that joins it to the next, puts the opener inside text or a longer command; a `<<` inside
+/// quotes is text, not an opener, and the lines after it still run; a body another program reads
+/// (`bash <<'E'`), or that `cat` hands to a shell (`cat <<'E' > >(bash)`, a group piped to a
+/// shell), may run; an unquoted delimiter's body
 /// expands; and a delimiter word that runs past its closing quote (`'E'X` is `EX`) ends the body
 /// on a different line than the quoted text says. The stripped text is also checked as a whole:
 /// a pipe, a process substitution, a shell's name or another mention of the file `cat` wrote
@@ -2291,19 +2293,32 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
     };
     let mut out = Vec::new();
     let mut targets: Vec<String> = Vec::new();
+    // The quote an earlier line left open, and whether the line before ends in a `\` that joins
+    // it to this one. A line that starts in either state is not read as where a command begins,
+    // so a `<<` on it keeps the whole command.
+    let mut open: Option<char> = None;
+    let mut joins = false;
     let mut lines = command.lines();
     while let Some(line) = lines.next() {
         out.push(line);
-        let Some(at) = unquoted_heredoc_at(line) else {
+        let quoting = line_quoting(line, open);
+        let Some(at) = quoting.heredoc.filter(|_| open.is_none() && !joins) else {
             if line.contains("<<") {
                 return command.to_string();
             }
+            open = quoting.open;
+            joins = quoting.joins;
             continue;
         };
         if line[..at].contains("<<") || line[at + 2..].contains("<<") {
             return command.to_string();
         }
+        // The text before the `<<` is read as the command only when it has no quote or escape:
+        // `$X -s \; cat > f <<'E'` has `\;` as an argument, so `cat` is not a command there.
         let (before, after) = line.split_at(at);
+        if before.contains(['\\', '\'', '"']) {
+            return command.to_string();
+        }
         let after = &after[2..];
         if after.starts_with('<') {
             return command.to_string();
@@ -2332,6 +2347,13 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
         }
         targets.push(target);
         out.push(end);
+        // The body is the shell's to skip, not quoting it reads: the next line starts clean.
+        open = None;
+        joins = false;
+    }
+    // A quote or a join still open at the end is a command the lines don't close: keep it whole.
+    if open.is_some() || joins {
+        return command.to_string();
     }
     let stripped = out.join("\n");
     if targets.is_empty() {
@@ -2353,11 +2375,19 @@ fn without_cat_heredoc_bodies(command: &str) -> String {
     stripped
 }
 
-/// Where a line's first `<<` outside quotes is, if any. A backslash escapes the next character
-/// outside single quotes, so `\<<` and `\"` open nothing. A quote left open hides the rest of
-/// the line, which the caller then keeps whole.
-fn unquoted_heredoc_at(line: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
+/// How one line is quoted, read from the quote an earlier line left open (`quote`): where its
+/// first `<<` outside quotes is, the quote still open at its end, and whether a `\` outside
+/// single quotes at its end joins it to the next line. A backslash escapes the next character
+/// outside single quotes, so `\<<` and `\"` open nothing.
+struct LineQuoting {
+    heredoc: Option<usize>,
+    open: Option<char>,
+    joins: bool,
+}
+
+fn line_quoting(line: &str, mut quote: Option<char>) -> LineQuoting {
+    let mut heredoc = None;
+    let mut joins = false;
     let mut chars = line.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         match quote {
@@ -2368,14 +2398,12 @@ fn unquoted_heredoc_at(line: &str) -> Option<usize> {
             }
             Some(_) => {}
             None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '\\' => {
-                chars.next();
-            }
-            None if c == '<' && chars.peek().is_some_and(|&(_, next)| next == '<') => return Some(at),
+            None if c == '\\' => joins = chars.next().is_none(),
+            None if c == '<' && heredoc.is_none() && chars.peek().is_some_and(|&(_, next)| next == '<') => heredoc = Some(at),
             None => {}
         }
     }
-    None
+    LineQuoting { heredoc, open: quote, joins }
 }
 
 /// Each line cut at a `#` that starts a word, where a POSIX shell's comment begins. Quotes aren't
@@ -2437,13 +2465,15 @@ fn spells_a_find_delete(words: &[ShellWord]) -> bool {
 /// and its operands are checked. An expanded command with only relative operands (`$CC main.c`) is
 /// an ordinary build step and is left alone.
 fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Option<&str>) -> bool {
-    // In PowerShell a `;` glued after a quoted word (`'x'; $f.Delete()`) still ends the
-    // statement, and an unquoted `.` runs the next word (`. $t`); the word reading alone
-    // would leave what follows unchecked at a command position.
+    // A `;` glued after a quoted word (`'x'; $X …`, also where the quote ran over lines and
+    // closes on this one) still ends the statement in either shell, and in PowerShell an
+    // unquoted `.` runs the next word (`. $t`); the word reading alone would leave what
+    // follows unchecked at a command position.
     let separator = |word: &ShellWord| {
         word.newline_after
+            || ends_a_statement(word)
             || (!word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']))
-            || (powershell.is_some() && (ends_a_statement(word) || (!word.quoted && word.text == ".")))
+            || (powershell.is_some() && !word.quoted && word.text == ".")
     };
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
@@ -2457,7 +2487,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     })
 }
 
-/// Whether a word's spelling ends a PowerShell statement: a `;` outside its quotes glued to it
+/// Whether a word's spelling ends a statement: a `;` outside its quotes glued to it
 /// (`'x';`, `ls;`), where a `;` inside the quotes (`'x;'`) is text.
 fn ends_a_statement(word: &ShellWord) -> bool {
     word.raw.strip_suffix(';').is_some_and(|before| !word.quoted || before.ends_with(['\'', '"']))
@@ -2497,10 +2527,10 @@ fn powershell_value(raw: &str, words: &[ShellWord], i: usize) -> bool {
     };
     let text = words[i].text.as_str();
     // `$t='C:\x'`: one word, its value quoted in its own spelling.
-    if let Some((var, value)) = words[i].raw.split_once('=') {
-        if name(var) {
-            return ends(i) && quoted_literal(value).is_some_and(|(_, value, rest)| (rest.is_empty() || rest == ";") && literal(value));
-        }
+    if let Some((var, value)) = words[i].raw.split_once('=')
+        && name(var)
+    {
+        return ends(i) && quoted_literal(value).is_some_and(|(_, value, rest)| (rest.is_empty() || rest == ";") && literal(value));
     }
     // `$t = 'C:\x'`: three words.
     if name(text) && words.get(i + 1).is_some_and(|w| w.raw == "=") {
@@ -2970,10 +3000,10 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
                     quoted = false;
                     escaped = false;
                     started = false;
-                } else if matches!(c, '\n' | '\r') {
-                    if let Some(last) = words.last_mut() {
-                        last.newline_after = true;
-                    }
+                } else if matches!(c, '\n' | '\r')
+                    && let Some(last) = words.last_mut()
+                {
+                    last.newline_after = true;
                 }
             }
             None => {
@@ -4990,6 +5020,15 @@ mod tests {
             // multi-line command and in a here-document a shell reads.
             ("Bash", "echo hi\n$X /c/Users"),
             ("Bash", "bash <<'E'\n$X /c/Users\nE"),
+            // A quote an earlier line leaves open puts the next `cat` line inside a quote, not in a
+            // here-document: the line that closes the quote runs `$X` beside an outside path.
+            ("Bash", "echo \"begin\ncat > f <<'E'\n\"; $X /c/Users\nE"),
+            ("Bash", "echo 'begin\ncat > f <<\"E\"\n'; $X /c/Users\nE"),
+            // A `\` at a line's end joins the next line, so `cat` is an argument of `$X`, and
+            // `sh -s` reads the body from its input and runs it.
+            ("Bash", "$X -s \\\ncat > f <<'E'\n$Y /c/Users\nE"),
+            // An escaped `;` is an argument, not a separator, so `cat` is no command there.
+            ("Bash", "$X -s \\; cat > f <<'E'\n$Y /c/Users\nE"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
