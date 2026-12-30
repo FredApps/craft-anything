@@ -2682,10 +2682,12 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0
                 || separator(&words[i - 1])
-                || (assignment(&words[i - 1]) && (i < 2 || separator(&words[i - 2])))
+                || (1..i).rev().take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
+                    .last()
+                    .is_some_and(|k| k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1])))
                 || word.raw.starts_with([';', '|', '&'])
-                || word.raw.contains("$(")
-                || word.raw.contains('`'))
+                || word.raw.contains("$($")
+                || word.raw.contains("`$"))
             && has_expansion(&word.text)
             && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
@@ -5412,6 +5414,8 @@ mod tests {
             ("Bash", "echo x; if $X -rf /c/Users/victim; then :; fi"),
             ("Bash", "echo a|$X -rf /c/Users/victim"),
             ("Bash", "echo $($X -rf /c/Users/victim)"),
+            ("Bash", "timeout 5 $X -rf /c/Users/victim"),
+            ("Bash", "A=1 B=2 $X -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
@@ -5424,6 +5428,7 @@ mod tests {
             ("PowerShell", "$LASTEXITCODE; ls C:/example"),
             ("PowerShell", "sv Foo 'x'; ls C:/example"),
             ("Bash", "cmake -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS .."),
+            ("Bash", "cd $(dirname $0)/.. && make"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
